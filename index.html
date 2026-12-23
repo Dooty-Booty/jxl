@@ -2824,21 +2824,63 @@ AV.get=function(text){const k=HV.voice+'|'+text;if(AV.cache.has(k))return AV.cac
   const p=fetch('/tts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,voice:HV.voice.slice(3)}),signal:AbortSignal.timeout(22000)}).then(r=>{if(!r.ok)throw new Error('error '+r.status);return r.blob()});
   AV.cache.set(k,p);p.catch(()=>AV.cache.delete(k));return p};
 HV.kv=()=>HV.voice.startsWith('ms:')?'af_heart':HV.voice;
-HV.load=function(){if(HV.p)return HV.p;HV.state='loading';
-  HV.p=(async()=>{try{const {KokoroTTS}=await import('https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm');
-    let dev='wasm';try{if(navigator.gpu&&await navigator.gpu.requestAdapter())dev='webgpu'}catch(e){}
-    const mk=d=>KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX',{dtype:d==='webgpu'?'fp32':'q8',device:d,progress_callback:p=>{if(p.status==='progress'&&/onnx/.test(p.file||'')){HV.pct=Math.round(p.progress||0);const vl=document.getElementById('vvoice');if(vl&&HV.state==='loading'&&!AV.use())vl.textContent='⏳ Human voice '+HV.pct+'%'}}});
+const KOKORO='https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm',KMODEL='onnx-community/Kokoro-82M-v1.0-ONNX';
+/* Some graphics cards turn the voice into buzzing or silence. So one known sentence is made first and compared with how it should sound
+   (loudness in 10 pitch bands, 20 times a second). 1 = the same, good computers score about .99, buzzing scores under .9. */
+HV.TEST='Hello there. Let us learn something new.';HV.REF="(((((((((((((((((((((((((((((((((((((((()(((((((((2--397810*9:7?GKJDD>LaXWYQBFA@Ba^QMC062.?a]UOJ9=96?`]]TP@F@76`O^YQ7@:/>bDUML?@68DRD?:59535][]WMCMI?>YVSUHAKG=3VSORMEMA9)TQMMLGJ03)OWDDD>E,.(57014/:**(0.)**()(((.+)))(((((-)((((((((CF?./)((((]X[XUNFD>7ZXYYWNMEA6W_][UMJFB;QHEA>8:9FQ866668979AZPZOK=174/`Q[YQOEFA.^aZQSIP=6)LcZQPEL@7)XbVAB26535AA:79566?J[XUUVN@>=B]TSLOH;62)PB=20,--,+XTTNE=DA;:]TPDA3BE8/_UOA?521)(_QS@</0-)(\\_XFC2ED?*[UTKC5HF;,OSOF>8D>8)IILD>=641(NIE?@2**+(C=25=3*))(,,)))(((((*)((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((";
+HV.score=function(x){const n=1200,N=2048,ed=[80,200,350,550,800,1200,1800,2600,3800,5500,8000],B=[],L=Math.floor(x.length/n)*n;
+  for(let i=0;i<L-N;i+=n){const re=new Float64Array(N),im=new Float64Array(N);
+    for(let k=0;k<N;k++){let j=0;for(let b=1,m=k;b<N;b<<=1,m>>=1)j=j<<1|m&1;re[j]=x[i+k]*(.5-.5*Math.cos(2*Math.PI*k/(N-1)))}
+    for(let len=2;len<=N;len<<=1){const h=len>>1;for(let k=0;k<h;k++){const c=Math.cos(-2*Math.PI*k/len),s=Math.sin(-2*Math.PI*k/len);for(let p=k;p<N;p+=len){const q=p+h,a=re[q]*c-im[q]*s,b=re[q]*s+im[q]*c;re[q]=re[p]-a;im[q]=im[p]-b;re[p]+=a;im[p]+=b}}}
+    for(let e=0;e<10;e++){let t=0,c=0;for(let k=Math.ceil(ed[e]*N/24000);k*24000/N<ed[e+1];k++){t+=re[k]*re[k]+im[k]*im[k];c++}B.push(Math.log10(t/c+1e-3))}}
+  const m=Math.min(B.length,HV.REF.length)/10|0;if(m<30)return 0;let ab=0,aa=0,bb=0;
+  for(let e=0;e<10;e++){let ma=0,mb=0;for(let f=0;f<m;f++){ma+=HV.REF.charCodeAt(f*10+e)/10;mb+=B[f*10+e]}ma/=m;mb/=m;for(let f=0;f<m;f++){const p=HV.REF.charCodeAt(f*10+e)/10-ma,q=B[f*10+e]-mb;ab+=p*q;aa+=p*p;bb+=q*q}}
+  const v=ab/Math.sqrt(aa*bb);return v>0?v:0};
+HV.GOOD=.93;HV.n=1;
+HV.prog=p=>{if(p.status==='progress'&&/onnx/.test(p.file||'')){HV.pct=Math.round(p.progress||0);const vl=document.getElementById('vvoice');if(vl&&HV.state==='loading'&&!AV.use())vl.textContent='⏳ Human voice '+HV.pct+'%'}};
+/* graphics card: fast */
+HV.mkGPU=async()=>{const {KokoroTTS}=await import(KOKORO);return KokoroTTS.from_pretrained(KMODEL,{dtype:'fp32',device:'webgpu',progress_callback:HV.prog})};
+/* processor: slower but right on every computer. A few helpers work side by side in the background so the page never freezes. */
+HV.mkCPU=async function(){const src=`let m;onmessage=async e=>{const d=e.data;try{if(d.load){const K=(await import(${JSON.stringify(KOKORO)})).KokoroTTS;m=await K.from_pretrained(${JSON.stringify(KMODEL)},{dtype:'q8',device:'wasm',progress_callback:p=>{if(p.status==='progress')postMessage({p:{status:p.status,file:p.file,progress:p.progress}})}});postMessage({ok:1})}else{const a=await m.generate(d.text,d.o);postMessage({ok:1,audio:a.audio,blob:a.toBlob()})}}catch(x){postMessage({err:String(x&&x.message||x).slice(0,200)})}}`;
+  const url=URL.createObjectURL(new Blob([src],{type:'text/javascript'}));
+  const ask=(w,d)=>new Promise((res,rej)=>{w.onmessage=e=>{const r=e.data;if(r.p)HV.prog(r.p);else r.err?rej(new Error(r.err)):res(r)};w.onerror=e=>rej(new Error(e.message||'voice helper stopped'));w.postMessage(d)});
+  const phone=/Mobi|Android|iPhone|iPad/i.test(navigator.userAgent),want=phone?1:Math.max(1,Math.min(3,(navigator.hardwareConcurrency||2)>>1,(navigator.deviceMemory||8)>>1));
+  const free=[],wait=[],give=w=>{const f=wait.shift();f?f(w):free.push(w)};
+  const first=new Worker(url,{type:'module'});await ask(first,{load:1});give(first);HV.n=1;
+  (async()=>{for(let i=1;i<want;i++){try{const w=new Worker(url,{type:'module'});await ask(w,{load:1});give(w);HV.n=i+1;HV.pump()}catch(e){break}}})();
+  return {generate:async(text,o)=>{const w=free.pop()||await new Promise(f=>wait.push(f));try{const r=await ask(w,{text,o});return {audio:r.audio,toBlob:()=>r.blob}}finally{give(w)}}}};
+HV.boot=async function(dev){try{
     toast('Getting the human voice ready… (the first time it downloads about '+(dev==='webgpu'?'300':'90')+' MB)');
-    try{HV.tts=await mk(dev)}catch(e){if(dev==='webgpu'){dev='wasm';HV.tts=await mk('wasm')}else throw e}
-    HV.dev=dev;HV.state='ready';toast('Human voice ready.');try{hvWarm()}catch(e){}
-  }catch(e){HV.state='failed';HV.err=String(e&&e.message||e);console.log('human voice unavailable',HV.err);toast('Human voice could not load: '+HV.err.slice(0,120))}})();return HV.p};
+    const test=async t=>HV.score((await t.generate(HV.TEST,{voice:'af_heart',speed:.95})).audio);
+    if(dev==='webgpu'){let t=null;try{t=await HV.mkGPU();HV.sc=await test(t)}catch(e){HV.sc=0}
+      if(HV.sc>=HV.GOOD){HV.tts=t;HV.n=1}else{console.log('graphics card voice is not right',HV.sc);try{t&&t.model.dispose()}catch(e){}localStorage.setItem('jxl_hv_gpu','bad');dev='wasm';toast('Switching to a voice that works on this computer (about 90 MB)…')}}
+    if(dev==='wasm'){HV.tts=await HV.mkCPU();HV.sc=await test(HV.tts);if(HV.sc<HV.GOOD)throw new Error('it does not sound right on this computer')}
+    HV.dev=dev;HV.state='ready';toast('Human voice ready.');buzzBtn();try{hvWarm()}catch(e){}HV.pump();
+  }catch(e){HV.state='failed';HV.err=String(e&&e.message||e);console.log('human voice unavailable',HV.err);toast('Human voice could not load: '+HV.err.slice(0,120));HV.q.splice(0).forEach(j=>j.rej(e))}};
+HV.load=function(){if(HV.p)return HV.p;HV.state='loading';
+  HV.p=(async()=>{let dev='wasm';try{if(localStorage.getItem('jxl_hv_gpu')!=='bad'&&navigator.gpu&&await navigator.gpu.requestAdapter())dev='webgpu'}catch(e){}await HV.boot(dev)})();return HV.p};
+/* leave the graphics card for good on this computer */
+HV.toCPU=function(){if(HV.dev!=='webgpu')return HV.p;localStorage.setItem('jxl_hv_gpu','bad');const old=HV.tts;HV.dev='';HV.state='loading';HV.pct=0;HV.cache.clear();HV.p=HV.boot('wasm').then(()=>{try{old.model.dispose()}catch(e){}});return HV.p};
+/* button in the lesson, for a bad sound that the check did not catch */
+function buzzBtn(){const o=document.getElementById('buzzb'),v=document.getElementById('vvoice');if(!(vp&&v&&HV.on&&HV.state==='ready'&&HV.dev==='webgpu'&&!AV.use()&&!(EL.key&&EL.ok))){if(o)o.remove();return}
+  if(!o)v.insertAdjacentHTML('afterend','<button type="button" id="buzzb" onclick="voiceBad()" title="Use this if the voice buzzes or crackles">Voice sounds bad?</button>')}
+async function voiceBad(){vStop();const me=vp;HV.toCPU();buzzBtn();await hvForget();if(vp===me&&vp)vGo(vp.i)}
+/* delete only the saved Heart lines, never saved ElevenLabs audio */
+const hvForget=()=>idb().then(db=>new Promise(res=>{const t=db.transaction('a','readwrite');t.objectStore('a').delete(IDBKeyRange.bound('hv','hv~'));t.oncomplete=t.onerror=()=>res()})).catch(()=>{});
+if(localStorage.getItem('jxl_hv_v')!=='3'){hvForget();localStorage.setItem('jxl_hv_v','3')}
+/* lines of a lesson that is no longer open are not needed */
+HV.drop=()=>HV.q.splice(0).forEach(j=>j.rej(new Error('closed')));
 HV.gen=function(text,urgent){const k=HV.kv()+'|'+text;
   if(HV.cache.has(k)){if(urgent){const i=HV.q.findIndex(j=>j.k===k);if(i>0){const [j]=HV.q.splice(i,1);HV.q.unshift(j)}}return HV.cache.get(k)}
   const p=new Promise((res,rej)=>{const job={k,text,res,rej};urgent?HV.q.unshift(job):HV.q.push(job);HV.pump()});HV.cache.set(k,p);p.catch(()=>HV.cache.delete(k));return p};
-HV.pump=async function(){if(HV.busy)return;HV.busy=true;try{while(HV.q.length){const j=HV.q.shift();try{let b=await idbGet('hv|'+j.k);if(!b){const a=await HV.tts.generate(j.text,{voice:j.k.slice(0,j.k.indexOf('|')),speed:.95});b=a.toBlob();idbPut('hv|'+j.k,b)}j.res(b)}catch(e){j.rej(e)}}}finally{HV.busy=false}};
-function hvSplit(s){const parts=String(s).split(/(?<=[.!?])\s+/),out=[];let cur='';for(const p of parts){if(cur&&(cur+' '+p).length>260){out.push(cur);cur=p}else cur=cur?cur+' '+p:p}if(cur)out.push(cur);return out}
-function hvBlobs(text,urgent){const ch=hvSplit(text),ps=[];for(let i=ch.length-1;i>=0;i--)ps[i]=HV.gen(ch[i],urgent);return Promise.all(ps)}
-function hvPlay(blobs,tok,end,onerr){let i=0;const next=()=>{if(tok!==vTok)return;if(i>=blobs.length){end();return}const url=URL.createObjectURL(blobs[i++]);const a=new Audio(url);vAudio=a;a.onended=()=>{URL.revokeObjectURL(url);next()};a.onerror=()=>onerr();a.play().catch(()=>onerr())};next()}
+/* hv3: older saved lines are not reused, because some computers saved buzzing */
+HV.run=0;HV.pump=function(){while(HV.state==='ready'&&HV.run<HV.n&&HV.q.length){const j=HV.q.shift();HV.run++;HV.one(j).finally(()=>{HV.run--;HV.pump()})}};
+HV.one=async function(j){try{const id='hv3|'+j.k;let b=await idbGet(id);if(!b){const make=async()=>{const a=await HV.tts.generate(j.text,{voice:j.k.slice(0,j.k.indexOf('|')),speed:.95});let e=0;for(let i=0;i<a.audio.length;i+=7)e+=a.audio[i]*a.audio[i];if(!(e/(a.audio.length/7)>1e-6))throw new Error('silent');return a.toBlob()};
+    const gpu=HV.dev==='webgpu';try{b=await make()}catch(e){if(!gpu)throw e;await HV.toCPU();if(HV.state!=='ready')throw e;b=await make()}if(HV.state==='ready')idbPut(id,b)}j.res(b)}catch(e){j.rej(e)}};
+function hvSplit(s){const parts=String(s).split(/(?<=[.!?])\s+/),out=[];let cur='';for(const p of parts){if(cur&&(cur+' '+p).length>(HV.dev==='wasm'?90:260)){out.push(cur);cur=p}else cur=cur?cur+' '+p:p}if(cur)out.push(cur);return out}
+function hvParts(text,urgent){const ch=hvSplit(text),ps=[];for(let i=ch.length-1;i>=0;i--)ps[i]=HV.gen(ch[i],urgent);return ps}
+function hvBlobs(text,urgent){return Promise.all(hvParts(text,urgent))}
+function hvPlay(blobs,tok,end,onerr){let i=0;const next=async()=>{if(tok!==vTok)return;if(i>=blobs.length){end();return}let bl;try{bl=await blobs[i++]}catch(e){if(tok===vTok)onerr();return}if(tok!==vTok)return;const url=URL.createObjectURL(bl);const a=new Audio(url);vAudio=a;a.onended=()=>{URL.revokeObjectURL(url);next()};a.onerror=()=>onerr();a.play().catch(()=>onerr())};next()}
 /* Andrew takes a few seconds per new line, so get the whole lesson one line at a time while it plays */
 async function avWarm(){const me=vp;if(!(me&&me.v&&vVoice&&!(EL.key&&EL.ok)))return;const L=[];me.v.scenes.forEach(s=>{if(s.seq)s.seq.forEach(it=>it.say&&L.push(it.say));else if(s.say)L.push(s.say)});
   for(const t of L){if(vp!==me||!AV.use())return;try{await AV.get(spk(t))}catch(e){}}}
@@ -2851,7 +2893,7 @@ async function testHV(){if(!HV.on)setHV(true);const e=document.getElementById('h
   await HV.load();hvStatus();if(HV.state!=='ready')return;e.textContent='Making the sample…';try{const b=await HV.gen('Hi there! I am your teacher. Let us learn something new together.',true);new Audio(URL.createObjectURL(b)).play();hvStatus()}catch(x){e.textContent='Could not play the sample.'}}
 if(HV.on)setTimeout(()=>HV.load(),1500);/* also loaded with Andrew, as his backup */
 const _openSettings0=openSettings;openSettings=function(){_openSettings0();hvStatus()};
-const _playVideoHV=playVideo;playVideo=function(id){AV.ok=HV.local;/* try Andrew again for each lesson */_playVideoHV(id);try{hvWarm()}catch(e){}};
+const _playVideoHV=playVideo;playVideo=function(id){AV.ok=HV.local;/* try Andrew again for each lesson */HV.drop();_playVideoHV(id);try{hvWarm()}catch(e){}buzzBtn()};
 let vAudio=null;
 function vStop(){vTok++;clearTimeout(vp&&vp.timer);if(vAudio){try{vAudio.pause()}catch(e){}vAudio=null}try{speechSynthesis.cancel()}catch(e){}}
 function vPrefetch(text){if(vVoice&&!(EL.key&&EL.ok)&&AV.use()){AV.get(spk(text)).catch(()=>{});return}if(vVoice&&EL.key&&EL.ok)ttsBlob(spk(text)).catch(()=>{})}
@@ -2862,8 +2904,8 @@ function vSpeak(text,tok,done){let fin=false;const end=()=>{if(fin||tok!==vTok)r
   if(EL.key&&EL.ok){ttsBlob(say).then(b=>{if(tok!==vTok)return;const url=URL.createObjectURL(b);const a=new Audio(url);vAudio=a;a.onended=()=>{URL.revokeObjectURL(url);end()};a.onerror=()=>{if(tok===vTok)browser()};a.play().catch(()=>{if(tok===vTok)browser()});vp.timer=setTimeout(end,60000)}).catch(e=>{EL.ok=false;EL.err=e.message;toast('ElevenLabs voice not available ('+e.message.slice(0,60)+'). Using the free human voice instead.');if(tok===vTok){clearTimeout(vp.timer);vSpeak(text,tok,done)}});return}
   if(AV.use()){vp.timer=setTimeout(end,90000);const al=vEl('vvoice');if(al)al.textContent='🎙 Andrew is getting ready…';const back=e=>{if(tok!==vTok)return;AV.ok=false;clearTimeout(vp.timer);toast('Andrew is not available right now ('+String(e&&e.message||'could not play').slice(0,60)+'). Using the Heart voice.');vSpeak(text,tok,done)};
     AV.get(say).then(b=>{if(tok!==vTok)return;if(al)al.textContent='🔊 Andrew';hvPlay([b],tok,end,back)}).catch(back);return}
-  if(HV.on&&HV.state==='ready'){const vl=vEl('vvoice');if(vl)vl.textContent='🎙 Preparing voice…';vp.timer=setTimeout(end,90000);
-    hvBlobs(say,true).then(bl=>{if(tok!==vTok)return;clearTimeout(vp.timer);const v2=vEl('vvoice');if(v2)v2.textContent='🔊 Human voice';hvPlay(bl,tok,end,()=>{if(tok===vTok){clearTimeout(vp.timer);browser()}})}).catch(()=>{if(tok===vTok){clearTimeout(vp.timer);browser()}});return}
+  if(HV.on&&HV.state==='ready'&&!(HV.dev==='wasm'&&hasNaturalVoice())){const vl=vEl('vvoice');if(vl)vl.textContent='🎙 Preparing voice…';vp.timer=setTimeout(end,90000);
+    {const bl=hvParts(say,true);bl.forEach(p=>p.catch(()=>{}));bl[0].then(()=>{if(tok!==vTok)return;clearTimeout(vp.timer);const v2=vEl('vvoice');if(v2)v2.textContent='🔊 Human voice';hvPlay(bl,tok,end,()=>{if(tok===vTok){clearTimeout(vp.timer);browser()}})}).catch(()=>{if(tok===vTok){clearTimeout(vp.timer);browser()}})}return}
   if(HV.on&&(HV.state==='idle'||HV.state==='loading')){const ld=HV.load();
     /* Brave/Chrome only have robotic built-in voices: wait for the human voice instead, then restart this scene */
     if(!hasNaturalVoice()){const vl=vEl('vvoice');if(vl)vl.textContent='⏳ Human voice '+(HV.pct?HV.pct+'%':'loading…');
@@ -6882,6 +6924,7 @@ const _diagTourP=diagTourScenes;diagTourScenes=function(key){const sc=_diagTourP
 
 /* country colors switch inside the map lesson videos */
 const _playVideoMC=playVideo;playVideo=function(id){_playVideoMC(id);if(!vp||!id.startsWith('lesson:'))return;const k=findSkill(id.slice(7)),b=vEl('vvoice');if(k&&k.map&&b)b.insertAdjacentHTML('afterend',mapColBtn('',k.map.key==='us'))};
+{const c=vClose;vClose=function(){HV.drop();return c.apply(this,arguments)}}
 </script>
 </body>
 </html>
